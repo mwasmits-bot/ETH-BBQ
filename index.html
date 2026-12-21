@@ -1581,12 +1581,15 @@ function kiesVers(gebruikt, soort, fabrieken, sleutel){
   return fabrieken[h % fabrieken.length]();
 }
 const hoofdletter = t => t.charAt(0).toUpperCase() + t.slice(1);
+const lijstNl = a => a.length < 2 ? a.join('') : a.slice(0,-1).join(', ') + ' en ' + a[a.length-1];
 
 // De échte Eredivisie (stand + topscorers) komt uit dezelfde functie als de stand in de app.
 let winterBronnen = { stand:null, fout:'' };
 async function laadWinterBronnen(){
   await Promise.all([
     laadSidebets().catch(()=>{}),
+    laadOrakel().catch(()=>{}),
+    laadLiveStand().catch(()=>{}),
     (async ()=>{
       try{
         const r = await fetch(STAND_API, { cache:'no-store' });
@@ -1710,6 +1713,73 @@ function winterKing(rank, totaal, gespeeld, aantalRondes, seizoenRondes){
   }
   const zonderInleg = Object.keys(voorspellingen).filter(n => !betaald.includes(n));
   if(zonderInleg.length) regels.push(`Let op: ${zonderInleg.join(', ')} ${zonderInleg.length===1?'staat':'staan'} wel met een voorspelling in het systeem, maar de inleg staat nog open — daarom ${zonderInleg.length===1?'telt die voorspelling':'tellen die voorspellingen'} (nog) niet mee in deze stand.`);
+  return regels;
+}
+
+// Eredivisie Orakel: dezelfde score als in de app (orakelScore) op basis van de actuele stand.
+function winterOrakel(seizoenRest, rankRegulier){
+  if(!orakelInfo) return null;
+  const regels = ['## 🔮 Eredivisie Orakel'];
+  const vs = orakelInfo.voorspellingen || {};
+  const namen = Object.keys(vs);
+  if(!orakelInfo.gepubliceerd || !namen.length){
+    const ingediend = orakelInfo.namen || [];
+    regels.push(ingediend.length
+      ? `${ingediend.length} deelnemer(s) hebben een Orakel-voorspelling ingediend (${ingediend.join(', ')}). De voorspellingen en de stand worden zichtbaar zodra de beheerder publiceert.`
+      : 'Er zijn nog geen Orakel-voorspellingen ingediend.');
+    return regels;
+  }
+  if(!liveStand || !(liveStand.stand||[]).length){
+    regels.push('De actuele Eredivisie-stand kon niet worden opgehaald, dus de Orakel-stand kan nu niet berekend worden.');
+    return regels;
+  }
+  const kampioenEcht = liveStand.stand[0].naam;
+  const scorers = liveStand.scorers || [];
+  const rijen = namen.map(n=>({ naam:n, ...orakelScore(vs[n]), pick:(vs[n].volgorde||[])[0]||'—' }))
+    .sort((a,b)=> b.totaal-a.totaal || a.naam.localeCompare(b.naam,'nl'));
+
+  regels.push(`Je voorspelde de volledige eindstand van de Eredivisie plus drie topscorers; de stand hieronder is een momentopname op basis van de échte tussenstand en topscorerslijst (bron: football-data.org). Per team op de juiste plek 3 punten (één plek ernaast: 1), de juiste kampioen levert 5 bonuspunten op en elk doelpunt van je topscorers telt voor 2 punten.`);
+  regels.push(rijen.map((r,i)=>`${i+1}. ${r.naam} — ${fmtN(r.totaal)} ptn (stand ${fmtN(r.standPt)} + topscorers ${fmtN(r.topPt)}) · kampioen-pick: ${r.pick}${r.kampioenGoed?' ✓':''}`).join('\n'));
+
+  // wie tipte welke kampioen, en wat er (nu) echt aan kop staat
+  const perPick = {};
+  rijen.forEach(r=>{ (perPick[r.pick] = perPick[r.pick] || []).push(r.naam); });
+  const pickTekst = Object.entries(perPick).sort((a,b)=>b[1].length-a[1].length)
+    .map(([team,wie])=>`${team} (${wie.length}×: ${wie.join(', ')})`).join('; ');
+  const goedK = perPick[kampioenEcht] || [];
+  regels.push(`Kampioen-picks: ${pickTekst}. Op dit moment staat ${kampioenEcht} bovenaan${goedK.length ? `, en dat zagen ${lijstNl(goedK)} goed aankomen` : ' — en die had niemand van jullie op de eerste plek'}.`);
+
+  // topscorers: wie tipte welke speler, en wie heeft niemand getipt?
+  const getipt = {};     // genormaliseerde naam -> deelnemers
+  rijen.forEach(r=>{ (vs[r.naam].topscorers||[]).forEach(t=>{ const k = normO(aliasVoor(t)); if(k) (getipt[k] = getipt[k] || new Set()).add(r.naam); }); });
+  const wieTipte = sc => { const k = normO(sc.naam); const hit = Object.keys(getipt).find(g=>g===k || k.includes(g) || g.includes(k)); return hit ? [...getipt[hit]] : []; };
+  const raak = scorers.map(sc=>({ ...sc, door: wieTipte(sc) })).filter(sc=>sc.door.length);
+  const gemist = scorers.slice(0,3).filter(sc=>!wieTipte(sc).length);
+  const topRegels = [];
+  if(raak.length){
+    const b = raak[0];
+    topRegels.push(`Best getipte topscorer: ${b.naam} met ${b.goals} goals, getipt door ${lijstNl(b.door)}.`);
+  } else {
+    topRegels.push('Geen enkele topscorer uit jullie lijstjes staat in de top 10 van de Eredivisie. Zo ver zijn de glazen bollen dus uit elkaar gegroeid.');
+  }
+  if(gemist.length) topRegels.push(`Niemand had ${lijstNl(gemist.map(sc=>`${sc.naam} (${sc.goals} goals)`))} in de lijst.`);
+  regels.push(topRegels.join(' '));
+
+  if(rijen.length >= 2){
+    const eerste = rijen[0], slot = rijen[rijen.length-1];
+    regels.push(`🔮 Nummer 1 — ${eerste.naam}: ` + kies([
+      `je glazen bol werkt. Met ${fmtN(eerste.totaal)} punten lees je de Eredivisie beter dan de studio-analisten, en die hebben tenminste een tafel met schermpjes. Niet te vroeg juichen, want er zijn nog ${seizoenRest} rondes te gaan — maar knap is het wel.`,
+      `de stand van de Eredivisie ligt bij jou al ingebakken: ${fmtN(eerste.totaal)} punten en terecht aan kop. Geef maar toe: je hebt stiekem een tweede abonnement op ESPN.`,
+      `applaus voor de Orakel-leider! ${fmtN(eerste.totaal)} punten, en dat zonder helderziende gaven (of in elk geval zonder dat toe te geven).`
+    ], eerste.naam));
+    regels.push(`🫶 Laatste — ${slot.naam}: ` + kies([
+      `kop op! Met nog ${seizoenRest} rondes te gaan kan de echte Eredivisie nog alle kanten op — en elk team dat omhoog of omlaag schuift, is een kans voor jou. De beste voorspellers beginnen vaak met een mislukte bol.`,
+      `${fmtN(slot.totaal)} punten is geen drama maar een vertrekpunt. Het seizoen is nog lang, de Eredivisie is notoir onvoorspelbaar — jouw ommekeer begint precies nu.`,
+      `iemand moet onderaan staan, en dat is eerlijk gezegd een prima plek om te kijken hoe de rest zich vergist. Hou vol: in de tweede seizoenshelft schuift de tabel nog flink.`
+    ], slot.naam) + (rankRegulier.indexOf(slot.naam) >= 0 && rankRegulier.indexOf(slot.naam) < 3 ? ` Troost: in het reguliere spel sta je ${rangTekst(rankRegulier.indexOf(slot.naam)+1)}, dus aan Scorito-talent ontbreekt het niet — alleen aan een kristallen bol voor de Eredivisie.` : ''));
+    const regPlek = rankRegulier.indexOf(eerste.naam) + 1;
+    if(regPlek > rankRegulier.length - 3) regels.push(`(Opvallend: ${eerste.naam} kent de Eredivisie blijkbaar beter dan de eigen Scorito-opstelling — plek ${regPlek} in het reguliere spel. Misschien de bol maar eens gebruiken bij de transferwindow.)`);
+  }
   return regels;
 }
 
@@ -1859,6 +1929,10 @@ function tplWinterstop(){
   // ---------- 4. Scorito King ----------
   const king = winterKing(rank, totaal, gespeeld, nrs.length, seizoenRondes);
   if(king){ R.push(''); king.forEach((r,i)=>{ if(i>1) R.push(''); R.push(r); }); }
+
+  // ---------- 4b. Eredivisie Orakel ----------
+  const orakel = winterOrakel(rest, rank);
+  if(orakel){ R.push(''); orakel.forEach((r,i)=>{ if(i>1) R.push(''); R.push(r); }); }
 
   // ---------- 5. de spelers in het zonnetje ----------
   R.push('');
