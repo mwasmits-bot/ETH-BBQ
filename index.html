@@ -846,6 +846,7 @@
             <option value="tussenstand">📊 Tussenstand</option>
             <option value="ronde">⚡ Laatste ronde</option>
             <option value="highlights">🎉 Weekend-highlights</option>
+            <option value="winterstop">❄️ Winterstop-tussenstand</option>
             <option value="orakel">🔮 Orakel-herinnering</option>
             <option value="vrij">✍️ Vrij bericht</option>
           </select>
@@ -859,6 +860,10 @@
       <div style="margin-top:12px">
         <label for="mailTekst">Bericht</label><br>
         <textarea id="mailTekst" rows="13" placeholder="Je bericht…" style="resize:vertical"></textarea>
+      </div>
+      <div id="mailGrafiekBlok" style="display:none;margin-top:12px">
+        <label class="mail-aanhef" for="mailMetGrafiek"><input type="checkbox" id="mailMetGrafiek" checked> 📈 Positieverloop als afbeelding meesturen (komt op de plek van <code>[[GRAFIEK]]</code> in het bericht)</label>
+        <img id="mailGrafiekPreview" alt="Voorbeeld van het positieverloop in de mail" style="display:block;max-width:100%;margin-top:8px;border-radius:8px;border:1px solid var(--line)">
       </div>
 
       <div class="knoppenrij" style="margin-top:14px">
@@ -1554,6 +1559,340 @@ function tplHighlights(){
 
   return { onderwerp:'🎉 Weekend-highlights — speelronde '+nr, tekst:R.join('\n') };
 }
+/* ---------- Winterstop-tussenstand: alle interne spellen in één (grappige) mail ---------- */
+const fmtN = n => Math.round(n).toLocaleString('nl-NL');
+const fmtS = n => (n < 0 ? '−' : n > 0 ? '+' : '') + fmtN(Math.abs(n));
+// Vaste keuze uit een lijst op basis van een sleutel (naam): zo blijft de tekst bij opnieuw
+// opbouwen hetzelfde i.p.v. elke keer te springen, en krijgt niet iedereen dezelfde grap.
+function kies(opties, sleutel){
+  let h = 0;
+  for(const c of String(sleutel)) h = (h*31 + c.charCodeAt(0)) >>> 0;
+  return opties[h % opties.length];
+}
+const rangTekst = n => n + 'e';
+// Kiest een variant die nog niet is gebruikt voor dit soort grap (begint bij de plek die de sleutel aanwijst)
+function kiesVers(gebruikt, soort, fabrieken, sleutel){
+  const gedaan = gebruikt[soort] || (gebruikt[soort] = new Set());
+  let h = 0; for(const c of String(sleutel)) h = (h*31 + c.charCodeAt(0)) >>> 0;
+  for(let i=0;i<fabrieken.length;i++){
+    const idx = (h+i) % fabrieken.length;
+    if(!gedaan.has(idx)){ gedaan.add(idx); return fabrieken[idx](); }
+  }
+  return fabrieken[h % fabrieken.length]();
+}
+const hoofdletter = t => t.charAt(0).toUpperCase() + t.slice(1);
+
+// De échte Eredivisie (stand + topscorers) komt uit dezelfde functie als de stand in de app.
+let winterBronnen = { stand:null, fout:'' };
+async function laadWinterBronnen(){
+  await Promise.all([
+    laadSidebets().catch(()=>{}),
+    (async ()=>{
+      try{
+        const r = await fetch(STAND_API, { cache:'no-store' });
+        const j = await r.json().catch(()=>({}));
+        winterBronnen = (r.ok && Array.isArray(j.stand) && j.stand.length)
+          ? { stand:j, fout:'' }
+          : { stand:null, fout: j.fout || ('serverfout '+r.status) };
+      }catch(e){ winterBronnen = { stand:null, fout:String(e.message||e) }; }
+    })()
+  ]);
+}
+
+function winterSpelerStats(nrs, namen, standen, totaal, gespeeld){
+  const eind = standen[standen.length-1];
+  const terug = standen[Math.max(0, standen.length-6)];     // 5 rondes eerder
+  const laatsteNr = nrs[nrs.length-1];
+  const ext = {};
+  nrs.forEach(nr => ext[nr] = extremen(data.rounds[nr].scores, nr));
+  const st = {};
+  namen.forEach(n=>{
+    const weken = nrs
+      .filter(nr => data.rounds[nr].telt && data.rounds[nr].scores[n]!==undefined && !isGeschrapteUitslag(n, nr))
+      .map(nr => ({ nr, p:data.rounds[nr].scores[n] }));
+    const gem = weken.length ? weken.reduce((a,w)=>a+w.p,0)/weken.length : 0;
+    const sd = weken.length ? Math.sqrt(weken.reduce((a,w)=>a+(w.p-gem)**2,0)/weken.length) : 0;
+    const beste = weken.reduce((b,w)=> !b || w.p > b.p ? w : b, null);
+    const slechtste = weken.reduce((b,w)=> !b || w.p < b.p ? w : b, null);
+    const laatsteScore = data.rounds[laatsteNr].scores[n];
+    const inLaatsteRonde = [...namen].filter(m=>data.rounds[laatsteNr].scores[m]!==undefined)
+      .sort((a,b)=>data.rounds[laatsteNr].scores[b]-data.rounds[laatsteNr].scores[a]);
+    st[n] = {
+      naam:n, tot: totaal[n]||0, gem, sd, beste, slechtste,
+      posNu: eind.pos[n], pos5: terug.pos[n],
+      stijging: terug.pos[n] - eind.pos[n],               // positief = gestegen
+      weekWinsAantal: nrs.filter(nr=>ext[nr].winnaars.includes(n)).length,
+      weekLossAantal: nrs.filter(nr=>ext[nr].verliezers.includes(n)).length,
+      laatsteScore, laatsteRang: laatsteScore!==undefined ? inLaatsteRonde.indexOf(n)+1 : null,
+      laatsteAantal: inLaatsteRonde.length
+    };
+  });
+  return st;
+}
+
+function winterEredivisieAlinea(rankLeider, rankLaatste, totaal){
+  const b = winterBronnen.stand;
+  if(!b) return '';
+  const t = b.stand, sc = b.scorers || [];
+  if(t.length < 4) return '';
+  const l = t[0], laatste = t[t.length-1];
+  const zinnen = [
+    `Een blik over de schutting naar de échte Eredivisie: ${l.naam} gaat met ${l.punten} punten aan kop de winterstop in, op de hielen gezeten door ${t[1].naam} (${t[1].punten}) en ${t[2].naam} (${t[2].punten}). Onderaan sluit ${laatste.naam} de rij met ${laatste.punten} punten.`
+  ];
+  if(sc.length >= 3) zinnen.push(`De topscorerslijst wordt aangevoerd door ${sc[0].naam} (${sc[0].goals} goals), voor ${sc[1].naam} (${sc[1].goals}) en ${sc[2].naam} (${sc[2].goals}).`);
+  const echtPct = l.punten ? Math.round((l.punten-laatste.punten)/l.punten*100) : 0;
+  const onsPct = totaal[rankLeider] ? Math.round((totaal[rankLeider]-totaal[rankLaatste])/totaal[rankLeider]*100) : 0;
+  zinnen.push(`Tussen ${l.naam} en ${laatste.naam} zit ${echtPct}% verschil in punten; tussen ${rankLeider} en ${rankLaatste} bij ons slechts ${onsPct}%. Dat noemen wij spanning (of een poule vol gelijkwaardige middenmoters, maar dat zeggen we liever niet hardop).`);
+  return zinnen.join(' ');
+}
+
+// Scorito King: zolang het seizoen loopt is er nog geen kampioen. We rekenen daarom door alsof
+// de huidige koploper kampioen wordt en de huidige hekkensluiter laatste, met ieders gemiddelde
+// doorgetrokken naar het einde van het seizoen. Is de uitslag al vastgelegd, dan gebruiken we die.
+function winterKing(rank, totaal, gespeeld, aantalRondes, seizoenRondes){
+  const e = sbEindstand();
+  const voorspellingen = e.voorspellingen || {};
+  if(!e.actief && !Object.keys(voorspellingen).length) return null;
+  const regels = ['## 👑 Scorito King — kampioen & bbq-loser'];
+  const inleg = e.inleg || 10, bonus = e.naamBonus ?? 50;
+  const betaald = Object.keys(e.betaald || {}).filter(n => e.betaald[n]);
+  const pot = inleg * betaald.length;
+
+  if(!Object.keys(voorspellingen).length){
+    regels.push(`Er staat €${fmtN(pot)} in de pot en ${(e.voorspeldDoor||[]).length} deelnemer(s) hebben een voorspelling ingestuurd. Wie wat heeft gekozen blijft verborgen tot de deadline is verstreken — daarna zie je hier de stand.`);
+    return regels;
+  }
+
+  const definitief = !!(e.kampioen && e.laatste);
+  const rest = Math.max(0, seizoenRondes - aantalRondes);
+  const proj = n => Math.round((totaal[n]||0) + (totaal[n]||0)/Math.max(1, gespeeld[n]||1) * rest);
+  const kampioen = definitief ? e.kampioen : rank[0];
+  const laatste = definitief ? e.laatste : rank[rank.length-1];
+  const werk = n => definitief ? (totaal[n]||0) : proj(n);
+  const rangNu = n => { const i = rank.indexOf(n); return i < 0 ? '?' : rangTekst(i+1); };
+
+  regels.push(definitief
+    ? `De uitslag staat vast: ${kampioen} is kampioen en ${laatste} is laatste geworden. Dit is de eindstand van Scorito King (naambonus ${fmtN(bonus)} punten per goede naam).`
+    : `Er staat €${fmtN(pot)} in de pot (${betaald.length} inleggers). Er is nog geen kampioen, dus rekenen we even door: stel dat de huidige koploper (${kampioen}) kampioen wordt en de huidige hekkensluiter (${laatste}) laatste — met ieders gemiddelde doorgetrokken naar ${seizoenRondes} speelrondes komt ${kampioen} dan op ca. ${fmtN(werk(kampioen))} punten en ${laatste} op ca. ${fmtN(werk(laatste))}. Een goede naam levert ${fmtN(bonus)} punten op; het verschil tussen je puntengok en de werkelijke stand gaat er weer vanaf. Een projectie dus, geen uitspraak — de echte afrekening komt na ronde ${seizoenRondes}.`);
+
+  const stand = Object.keys(voorspellingen).filter(n => betaald.includes(n)).map(n=>{
+    const v = voorspellingen[n] || {};
+    const dK = v.kampioenPunten!=null ? Math.abs(v.kampioenPunten - werk(kampioen)) : 0;
+    const dL = v.laatstePunten!=null ? Math.abs(v.laatstePunten - werk(laatste)) : 0;
+    return { naam:n, v, punten: (v.kampioen===kampioen ? bonus : 0) - dK + (v.laatste===laatste ? bonus : 0) - dL };
+  }).sort((a,b)=> b.punten-a.punten || a.naam.localeCompare(b.naam,'nl'));
+
+  if(!stand.length){
+    regels.push('Er is nog niemand met een betaalde inleg én een voorspelling, dus er valt nog niets te rangschikken.');
+  } else {
+    regels.push(stand.map((r,i)=>`${i+1}. ${r.naam} — kampioen: ${r.v.kampioen} (nu ${rangNu(r.v.kampioen)}, gok ${fmtN(r.v.kampioenPunten||0)}), laatste: ${r.v.laatste} (nu ${rangNu(r.v.laatste)}, gok ${fmtN(r.v.laatstePunten||0)}) → ${definitief ? 'score' : 'voorlopige score'} ${fmtS(r.punten)}`).join('\n'));
+    const goedK = stand.filter(r=>r.v.kampioen===kampioen).map(r=>r.naam);
+    const goedL = stand.filter(r=>r.v.laatste===laatste).map(r=>r.naam);
+    regels.push(
+      (goedK.length ? `De naam van de kampioen heeft nu goed: ${goedK.join(', ')}. ` : `Niemand had ${kampioen} als kampioen. `)
+      + (goedL.length ? `De naam van de laatste heeft nu goed: ${goedL.join(', ')}.` : `En niemand had ${laatste} als laatste. `)
+      + (goedK.length && goedL.length ? '' : `De naambonussen van ${fmtN(bonus)} liggen dus nog voor het oprapen.`)
+    );
+    if(stand.length >= 2){
+      const eerste = stand[0], slot = stand[stand.length-1];
+      regels.push(`👑 Nummer 1 — ${eerste.naam}: ` + kies([
+        `je gokken zitten er op dit moment het dichtst bij. Dat vergt lef én rekenwerk, en dat siert je. Niet te vroeg de champagne ontkurken (het is een projectie), maar je mag er best een beetje trots op zijn.`,
+        `jij hebt het beste gevoel voor getallen van de poule: dichter bij de waarheid dan de rest, en dat zónder VAR. Applaus!`,
+        `de koploper van Scorito King, en terecht: wie zó dicht bij de eindstanden zit, heeft óf verstand van zaken óf een heel goed horoscoop-abonnement.`
+      ], eerste.naam));
+      const laagsteGok = Math.min(slot.v.kampioenPunten ?? Infinity, slot.v.laatstePunten ?? Infinity);
+      regels.push(`🫶 Laatste — ${slot.naam}: ` + kies([
+        `kop op! Scorito King wordt pas verdeeld na ronde ${seizoenRondes} en er zijn nog ${rest} rondes te gaan — dit is een marathon, geen sprint. Eén gelukkige transferwindow en de koers wijzigt.`,
+        `niet getreurd: ook de beste spits mist wel eens een open doel. Er is nog van alles mogelijk, en de naambonus van ${fmtN(bonus)} kan alles omgooien.`,
+        `iemand moet achteraan beginnen, en dat maakt de comeback straks alleen maar mooier. We rekenen op je!`
+      ], slot.naam) + (laagsteGok < 5000 ? ` (Eén praktische tip: je puntengok van ${fmtN(laagsteGok)} is wel erg voorzichtig voor een seizoen met ${seizoenRondes} rondes — even checken of er geen cijfer is weggevallen?)` : ''));
+    }
+  }
+  const zonderInleg = Object.keys(voorspellingen).filter(n => !betaald.includes(n));
+  if(zonderInleg.length) regels.push(`Let op: ${zonderInleg.join(', ')} ${zonderInleg.length===1?'staat':'staan'} wel met een voorspelling in het systeem, maar de inleg staat nog open — daarom ${zonderInleg.length===1?'telt die voorspelling':'tellen die voorspellingen'} (nog) niet mee in deze stand.`);
+  return regels;
+}
+
+function winterSpelerRegel(s, rankIdx, aantal, ctx){
+  const n = s.naam, rang = rankIdx+1, gapLeider = ctx.totaal[ctx.rank[0]] - s.tot;
+  const feiten = [];
+  if(rang === 1) feiten.push(kies([
+    `je staat bovenaan en hebt daarmee de grootste schietschijf op je rug van de hele poule.`,
+    `koploper in de winterstop: statistisch de beste plek om kampioen te worden, in de praktijk vooral een mooie manier om door iedereen gehaat te worden.`,
+    `aan kop bij de winterstop — in het echte voetbal betekent dat bijna niets, maar je mag er best even van genieten.`
+  ], n+'k'));
+  if(rang === aantal) feiten.push(kies([
+    `onderaan, maar met het beste uitzicht op de transferwindow: nergens in de poule is zoveel ruimte voor verbetering.`,
+    `je houdt de BBQ-kolen alvast warm. Iemand moet het doen, en je doet het met stijl.`,
+    `de lantaarndrager van de poule — maar elke grote comeback begint met een flinke achterstand.`
+  ], n+'l'));
+  if(ctx.recHoog && ctx.recHoog.naam === n) feiten.push(`je bent houder van de BBBB met ${fmtN(ctx.recHoog.punten)} punten in ronde ${ctx.recHoog.ronde}: de rest van de poule kijkt daar opgelucht én jaloers naar.`);
+  if(ctx.recLaag && ctx.recLaag.naam === n) feiten.push(`je bent (voorlopig) houder van de RFLPB met ${fmtN(ctx.recLaag.punten)} punten in ronde ${ctx.recLaag.ronde}: een prestatie waar je niet zomaar overheen komt. Bijna een kunstvorm.`);
+  if(s.stijging >= 3) feiten.push(kiesVers(ctx.gebruikt, 'stijg', [
+    () => `in vijf rondes klom je ${s.stijging} plekken (van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}) — sneller dan een flankspeler met een vrije baan.`,
+    () => `${s.stijging} plekken omhoog in vijf rondes (van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}): jij hebt de transferwindow eigenlijk al achter de rug.`,
+    () => `je klimt als een spits die de lucht in gaat bij een hoekschop: ${s.stijging} plekken in vijf rondes, van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}.`,
+    () => `stijger van de laatste weken: van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}. Wie dat zo doorzet, hoeft straks niet eens te wisselen.`
+  ], n));
+  if(s.stijging <= -3) feiten.push(kiesVers(ctx.gebruikt, 'daal', [
+    () => `in vijf rondes zakte je ${-s.stijging} plekken (van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}). Het leek wel een blessureperiode; de winterstop komt als geroepen.`,
+    () => `${-s.stijging} plekken omlaag in vijf rondes: dat gaat harder dan een ploeg die in de 90e minuut nog even een counter incasseert.`,
+    () => `van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)} in vijf rondes: de bal ging niet meer in de goede richting. Gelukkig is de winterstop een prima reset-knop.`,
+    () => `je gleed ${-s.stijging} plekken terug (van ${rangTekst(s.pos5)} naar ${rangTekst(s.posNu)}) — niet erg, zelfs de beste verdediger heeft wel eens een matte maand.`
+  ], n));
+  if(s.weekWinsAantal >= 2 && s.weekWinsAantal === ctx.maxWins) feiten.push(`${s.weekWinsAantal}× de hoogste score van de week: een echte weekwinnaar die weet hoe je een speelronde naar je hand zet.`);
+  if(s.weekLossAantal >= 2 && s.weekLossAantal === ctx.maxLoss) feiten.push(`${s.weekLossAantal}× de laagste score van de week: dat is geen pech meer, dat is een stijl. (Wel een stijl met aanmoedigingsprijs-potentieel.)`);
+  if(n === ctx.grilligst) feiten.push(`de achtbaan van de poule: van ${fmtN(s.slechtste.p)} tot ${fmtN(s.beste.p)} punten in één seizoen. Jouw opstelling komt met een veiligheidsgordel.`);
+  if(n === ctx.stabielst) feiten.push(`de meest constante van de poule: weinig uitschieters, veel degelijkheid. De verdedigende middenvelder onder de Scorito-managers.`);
+  if(rang === 2 || rang === 3) feiten.push(`slechts ${fmtN(gapLeider)} punten achter de koploper — dat is één goed weekend en een bak geluk.`);
+  if(s.laatsteRang && s.laatsteRang <= 2) feiten.push(`je sloot de rit voor de winterstop in stijl af: ${fmtN(s.laatsteScore)} punten in ronde ${ctx.laatsteNr} (${rangTekst(s.laatsteRang)} van ${s.laatsteAantal}). Doelpunt in de 94e minuut.`);
+  if(s.laatsteRang && s.laatsteRang >= s.laatsteAantal-1 && s.laatsteAantal >= 4) feiten.push(`ronde ${ctx.laatsteNr} wil je liever vergeten (${fmtN(s.laatsteScore)} punten, ${rangTekst(s.laatsteRang)} van ${s.laatsteAantal}). Gelukkig valt de winterstop daar precies achteraan.`);
+  if(!feiten.length) feiten.push(kies([
+    `een stabiele ${rangTekst(rang)} plek met gemiddeld ${fmtN(s.gem)} punten per week: middenmoot, maar met ruimte voor een ommekeer (of een afdaling).`,
+    `${rangTekst(rang)} plek, gemiddeld ${fmtN(s.gem)} per week. Niet om over naar huis te schrijven, wel om op voort te bouwen.`,
+    `je zit lekker in het peloton, ${fmtN(gapLeider)} punten achter de leider. Wie eerst durft te wisselen in de transferwindow, wint misschien wat.`
+  ], n+'m'));
+  const [eerste, tweede] = feiten;
+  return `**${n}** (${rangTekst(rang)}, ${fmtN(s.tot)} ptn) — ${eerste}${tweede ? ' ' + hoofdletter(tweede) : ''}`;
+}
+
+function tplWinterstop(){
+  const { nrs, namen, standen } = chartStanden();
+  const onderwerp0 = '❄️ Winterstop-tussenstand ETH Scorito BBQ';
+  if(nrs.length < 2 || namen.length < 2) return { onderwerp:onderwerp0, tekst:'Er zijn nog te weinig rondes ingevoerd voor een winterstop-tussenstand.' };
+
+  const laatsteNr = nrs[nrs.length-1];
+  const { totaal, gespeeld } = tellingen();
+  const rank = [...namen].sort((a,b)=>(totaal[b]||0)-(totaal[a]||0) || a.localeCompare(b,'nl'));
+  const eind = standen[standen.length-1], terug = standen[Math.max(0, standen.length-6)];
+  const st = winterSpelerStats(nrs, namen, standen, totaal, gespeeld);
+  const rec = records();
+  const stand = winterBronnen.stand;
+  const seizoenRondes = stand && stand.stand.length >= 4 ? (stand.stand.length-1)*2 : 34;
+  const rest = Math.max(0, seizoenRondes - nrs.length);
+  const L = rank[0], Z = rank[rank.length-1];
+  const gap1 = (totaal[L]||0) - (totaal[rank[1]]||0);
+  const gapZ = (totaal[rank[rank.length-2]]||0) - (totaal[Z]||0);
+  const echtLaatste = stand ? stand.stand[stand.stand.length-1] : null;
+  const sc = stand ? (stand.scorers||[]) : [];
+
+  const R = [];
+  R.push('Mannen,');
+  R.push('');
+  R.push(`De Eredivisie gaat de winterstop in, de sneeuwschuivers staan klaar en wij tellen de schade op. Na ${nrs.length} speelrondes is het tijd voor de balans van ETH Scorito BBQ — en omdat de transferwindow er weer aankomt, worden de kaarten straks opnieuw geschud. Wie nu bovenaan staat: geniet ervan, want je selectie gaat straks onder het mes. Wie onderaan staat: de transferwindow is jouw nieuwe beste vriend.`);
+  const echt = winterEredivisieAlinea(L, Z, totaal);
+  if(echt){ R.push(''); R.push(echt); }
+  R.push('');
+  R.push('[[GRAFIEK]]');
+
+  // ---------- 1. reguliere spel ----------
+  R.push('');
+  R.push('## 🏆 Het reguliere spel — de Beker');
+  R.push(rank.map((n,i)=>{
+    const d = st[n].stijging;
+    return `${i+1}. ${n} — ${fmtN(totaal[n]||0)} ptn${d>0?`  ▲${d}`:d<0?`  ▼${-d}`:''}`;
+  }).join('\n'));
+  R.push(`(▲▼ = plekken gestegen of gezakt in de laatste 5 rondes. De 2 slechtste van de eerste 4 rondes tellen per deelnemer niet mee.)`);
+  R.push('');
+  R.push(`👑 Nummer 1 — ${L}: ` + kies([
+    `wat een klasse. Je speelt dit seizoen alsof je de VAR in je zak hebt: elke beslissing lijkt in jouw voordeel uit te vallen. Neem de winter om je lauweren te poetsen — maar kijk wel even over je schouder, want ${rank[1]} zit er maar ${fmtN(gap1)} punten achter.`,
+    `applaus! Met ${fmtN(totaal[L])} punten loop je rondjes om de rest: spits, spelverdeler én aanvoerder in één. De wisseltrofee staat al een beetje te blinken in de vitrine — pas wel op dat ${rank[1]} (${fmtN(gap1)} punten achter) niet de sleutel van die vitrine heeft.`,
+    `aan kop, en eerlijk is eerlijk: dat is verdiend. Je opstellingen zijn zo strak als een Cruijff-draai uit de oude doos. De rest hijgt ${fmtN(gap1)} punten (of meer) in je nek en jij maakt het er elke week weer mooi uitzien.`
+  ], L));
+  R.push('');
+  R.push(`🫶 Laatste — ${Z}: ` + kies([
+    `kop op! Dit is geen sprint maar een marathon — en iemand moet de kolen op de BBQ toch aansteken, liefst iemand met gevoel voor vuur. Het gat naar plek ${rank.length-1} is maar ${fmtN(gapZ)} punten: één goed weekend en je hangt weer in het midden.`,
+    `niet getreurd. ${echtLaatste ? `${echtLaatste.naam} staat in de échte Eredivisie ook onderaan en strikt elk weekend gewoon weer de veters.` : 'Zelfs in de echte Eredivisie komt er elke winter een ploeg die onderaan staat en stiekem toch nog gelooft.'} Met ${rest} rondes te gaan en een transferwindow voor de boeg is er nog van alles mogelijk. Plek ${rank.length-1} is maar ${fmtN(gapZ)} punten weg.`,
+    `de enige weg is omhoog. Letterlijk: onderaan staan kan niet erger, dus alles wat nu komt is winst. Denk aan artikel 2 van het reglement, maar bedenk ook: ${fmtN(gapZ)} punten naar plek ${rank.length-1} is geen afgrond, dat is een flinke sprong. Jij kunt dit.`
+  ], Z));
+
+  // ---------- 2. hoogste weekscore ----------
+  R.push('');
+  R.push('## ⚡ Hoogste weekscore — BrianBrobbeyBeast Bokaal (BBBB)');
+  const topWeken = rec ? [...rec.prestaties].sort((a,b)=>b.punten-a.punten || a.ronde-b.ronde).slice(0,5) : [];
+  if(topWeken.length){
+    R.push(topWeken.map((p,i)=>`${i+1}. ${p.naam} — ${fmtN(p.punten)} ptn (ronde ${p.ronde})`).join('\n'));
+    R.push('');
+    const h = topWeken[0];
+    R.push(`👑 Nummer 1 — ${h.naam}: met ${fmtN(h.punten)} punten in ronde ${h.ronde} heb je de BBBB stevig in handen. ` + kies([
+      `Zo'n score krijg je niet met geluk, dat is een opstelling waar de scoreborden moeite mee hadden.`,
+      `De rest van de poule kijkt toe zoals een verdediger naar een spits die er alweer voorbij is.`,
+      `Dat is geen week, dat is een hattrick met een assist erbij.`
+    ], h.naam) + (h.ronde===laatsteNr ? ` En dat nog wel in de allerlaatste ronde vóór de winterstop: een afscheidsgoal in de 94e minuut.` : '')
+      + (sc.length ? ` Waar de Eredivisie ${sc[0].naam} (${sc[0].goals} goals) heeft, hebben wij ${h.naam}.` : ''));
+    const beste = namen.map(n=>st[n]).sort((a,b)=>a.beste.p-b.beste.p)[0];
+    R.push('');
+    R.push(`🫶 Laatste — ${beste.naam}: jouw beste week is ${fmtN(beste.beste.p)} punten (ronde ${beste.beste.nr}), de laagste "beste week" van de poule — en voor veel anderen een prima week. ` + kies([
+      `Kop op: één onvergetelijke ronde (en een geslaagde transferwindow) en je zit zo in de top 5.`,
+      `Elke topscorer begint met een mislukte poging. Jouw uitschieter komt eraan, dat voel ik.`
+    ], beste.naam));
+  }
+
+  // ---------- 3. laagste weekscore ----------
+  R.push('');
+  R.push('## 📋 Laagste weekscore — RonaldKoemanLaffePisblek Bokaal (RFLPB)');
+  const laagWeken = rec ? [...rec.prestaties].filter(p=>!isGeschrapteUitslag(p.naam,p.ronde)).sort((a,b)=>a.punten-b.punten || a.ronde-b.ronde).slice(0,5) : [];
+  if(laagWeken.length){
+    R.push(laagWeken.map((p,i)=>`${i+1}. ${p.naam} — ${fmtN(p.punten)} ptn (ronde ${p.ronde})`).join('\n'));
+    const gemPerRonde = nrs.map(nr=>({ nr, gem: Object.values(data.rounds[nr].scores).reduce((a,b)=>a+b,0)/Math.max(1,Object.keys(data.rounds[nr].scores).length) }));
+    const zwartste = [...gemPerRonde].sort((a,b)=>a.gem-b.gem)[0];
+    const totGem = gemPerRonde.reduce((a,r)=>a+r.gem,0)/gemPerRonde.length;
+    const inZwartste = laagWeken.filter(p=>p.ronde===zwartste.nr).length;
+    if(zwartste.gem < totGem*0.7 && inZwartste >= 2){
+      R.push(`Opvallend: ${inZwartste===laagWeken.length ? `alle ${inZwartste}` : `${inZwartste} van de ${laagWeken.length}`} laagste scores komen uit ronde ${zwartste.nr}. Dat was voor de hele poule een zwarte bladzijde (gemiddeld maar ${fmtN(zwartste.gem)} punten, tegen ${fmtN(totGem)} normaal). Geen weekend, maar een natuurramp.`);
+    }
+    R.push('');
+    const l = laagWeken[0];
+    R.push(`👑 Nummer 1 — ${l.naam}: gefeliciteerd! Met ${fmtN(l.punten)} punten in ronde ${l.ronde} heb je de RFLPB — de felbegeerde aanmoedigingsprijs — stevig in je bezit. ` + kies([
+      `Niet iedereen durft zó diep te gaan. Dat vergt lef, creativiteit en een opstelling waar zelfs de VAR niet uitkomt. Wij noemen het: gedurfd.`,
+      `Een record in omgekeerde richting is nog altijd een record. Hang 'm met trots in de vitrine, naast de BBQ-tang.`,
+      `Het is net als een owngoal in de Kuip: zeldzaam, onvergetelijk en eigenlijk een beetje bewonderenswaardig.`
+    ], l.naam));
+    const veiligst = namen.map(n=>st[n]).sort((a,b)=>b.slechtste.p-a.slechtste.p)[0];
+    R.push('');
+    R.push(`🫶 Laatste — ${veiligst.naam}: je slechtste week is ${fmtN(veiligst.slechtste.p)} punten (ronde ${veiligst.slechtste.nr}), de hoogste van de poule — dus geen kans op de RFLPB. ` + kies([
+      `Prachtig, een beetje saai misschien, maar prachtig. Wie nooit echt diep zakt, wint op den duur de marathon.`,
+      `Zie het als compliment: jij hebt geen vloer in je spel. Alleen de aanmoedigingsprijs laat je daardoor liggen.`
+    ], veiligst.naam));
+  }
+
+  // ---------- 4. Scorito King ----------
+  const king = winterKing(rank, totaal, gespeeld, nrs.length, seizoenRondes);
+  if(king){ R.push(''); king.forEach((r,i)=>{ if(i>1) R.push(''); R.push(r); }); }
+
+  // ---------- 5. de spelers in het zonnetje ----------
+  R.push('');
+  R.push('## 🎤 De spelers in het zonnetje');
+  R.push('Een korte analyse van elke deelnemer, met alle respect en een knipoog:');
+  const ctx = {
+    rank, totaal, laatsteNr,
+    recHoog: topWeken[0] || null,
+    recLaag: laagWeken[0] || null,
+    maxWins: Math.max(...namen.map(n=>st[n].weekWinsAantal)),
+    maxLoss: Math.max(...namen.map(n=>st[n].weekLossAantal)),
+    gebruikt: {},
+    grilligst: [...namen].sort((a,b)=>st[b].sd-st[a].sd)[0],
+    stabielst: [...namen].sort((a,b)=>st[a].sd-st[b].sd)[0]
+  };
+  rank.forEach((n,i)=>{ R.push(''); R.push(winterSpelerRegel(st[n], i, rank.length, ctx)); });
+
+  // ---------- 6. transferwindow ----------
+  R.push('');
+  R.push('## 🔄 De transferwindow: de kaarten worden opnieuw geschud');
+  R.push(`Nu de winterstop begint, gaat de transfermarkt weer open: tijd om je selectie onder de loep te nemen. Dump die spits die sinds oktober niet meer scoort, haal die middenvelder binnen waar iedereen het over heeft${sc.length ? ` (volgens de cijfers is dat ${sc[0].naam}, met ${sc[0].goals} goals de topscorer van de Eredivisie)` : ''}, en bedenk dat er nog ${rest} speelrondes te gaan zijn: er kan nog van alles rechtgezet worden.`);
+  R.push('');
+  R.push(`Voor wie bovenaan staat geldt: verander niet te veel aan een winnend team. Voor wie onderaan staat: ga los. Misschien wel letterlijk — artikel 2 van het reglement zegt dat de nummer laatst gastheer van de BBQ wordt, en niemand wil in de voortuin protesteren. Succes met schuiven!`);
+  R.push('');
+  R.push(`Alle cijfers, de volledige tabellen en het Weekoverzicht: ${location.origin}`);
+  R.push('');
+  R.push(new Date().getMonth()===11 ? 'Fijne feestdagen, een heerlijke winterstop en tot in het nieuwe jaar.' : 'Een heerlijke winterstop en tot in het nieuwe jaar.');
+  R.push('');
+  R.push('Groet,');
+  R.push('De organisatie');
+
+  return { onderwerp: `❄️ Winterstop: de tussenstand van ETH Scorito BBQ (na ronde ${laatsteNr})`, tekst: R.join('\n') };
+}
+
 function tplOrakel(){
   const o = data.orakel || {};
   let regel;
@@ -1578,8 +1917,34 @@ Succes,
 De organisatie`;
   return { onderwerp:'🔮 Vergeet je Orakel-voorspelling niet!', tekst };
 }
+let mailBouwTeller = 0;
+function mailZonderGrafiek(t){   // [[GRAFIEK]] kan niet in "Open in mailprogramma" of een gekopieerd bericht
+  return String(t).replace(/^[ \t]*\[\[GRAFIEK\]\][ \t]*\r?\n?/gm, '').replace(/\n{3,}/g, '\n\n');
+}
+async function toonMailGrafiekVoorbeeld(){
+  const img = $('mailGrafiekPreview');
+  try{ const g = await maakMailGrafiek(); img.src = g.dataUrl; img.style.display = 'block'; }
+  catch(e){ img.removeAttribute('src'); img.style.display = 'none'; toonStatus('mailStatus','fout','Positieverloop-plaatje maken mislukt: '+esc(e.message)); }
+}
+async function bouwWinterstopBericht(){
+  const teller = ++mailBouwTeller;
+  toonStatus('mailStatus','info','Winterstop-mail opbouwen — stand van de echte Eredivisie ophalen…');
+  await laadWinterBronnen();
+  if(teller !== mailBouwTeller) return;          // ondertussen een ander bericht gekozen of opnieuw gebouwd
+  const res = tplWinterstop();
+  $('mailOnderwerp').value = res.onderwerp;
+  $('mailTekst').value = res.tekst;
+  await toonMailGrafiekVoorbeeld();
+  if(teller !== mailBouwTeller) return;
+  toonStatus('mailStatus','info', winterBronnen.stand
+    ? 'Winterstop-mail klaar ✓ Lees \'m door en pas aan waar je wilt — de afbeelding staat op de plek van [[GRAFIEK]].'
+    : 'Winterstop-mail klaar, maar zonder de échte Eredivisie-stand ('+esc(winterBronnen.fout||'niet beschikbaar')+'). Lees \'m door en pas aan waar je wilt.');
+}
 function bouwMailBericht(){
   const keuze = $('mailKeuze').value;
+  mailBouwTeller++;
+  $('mailGrafiekBlok').style.display = keuze==='winterstop' ? 'block' : 'none';
+  if(keuze==='winterstop'){ bouwWinterstopBericht(); return; }
   let res;
   if(keuze==='tussenstand') res = tplTussenstand();
   else if(keuze==='ronde') res = tplRonde();
@@ -1605,7 +1970,7 @@ function persoonlijkeAanhef(tekst, naam){
 }
 function openMailto(ontvangers){
   if(!ontvangers.length){ toonStatus('mailStatus','fout','Geen ontvangers geselecteerd.'); return; }
-  let body = $('mailTekst').value;
+  let body = mailZonderGrafiek($('mailTekst').value);
   if(ontvangers.length===1 && $('mailAanhef') && $('mailAanhef').checked){
     body = persoonlijkeAanhef(body, ontvangers[0].naam);
   }
@@ -1702,6 +2067,14 @@ if($('btnMailVerstuur')) $('btnMailVerstuur').addEventListener('click', async ()
   try{
     const persoonlijk = gekozen.length===1 && $('mailAanhef') && $('mailAanhef').checked;
     const body = persoonlijk ? persoonlijkeAanhef(tekst, gekozen[0].naam) : tekst;
+    // Staat [[GRAFIEK]] in het bericht en staat het vinkje aan? Dan eerst het plaatje uploaden;
+    // het wordt in de mail als gewone afbeelding-URL opgenomen.
+    let afbeeldingId;
+    if(tekst.includes('[[GRAFIEK]]') && $('mailMetGrafiek') && $('mailMetGrafiek').checked){
+      toonStatus('mailStatus','info','Positieverloop-plaatje klaarmaken en uploaden…');
+      afbeeldingId = await uploadMailGrafiek();
+      toonStatus('mailStatus','info','Bezig met versturen…');
+    }
     const r = await fetch(API_MAIL, {
       method:'POST',
       headers:{'Content-Type':'application/json','x-wachtwoord':adminWachtwoord},
@@ -1709,6 +2082,7 @@ if($('btnMailVerstuur')) $('btnMailVerstuur').addEventListener('click', async ()
         ontvangers: gekozen.map(g=>g.email),
         onderwerp,
         tekst: body,
+        afbeeldingId
       })
     });
     const j = await r.json().catch(()=>({}));
@@ -1737,7 +2111,7 @@ if($('btnMailKopieerAdres')) $('btnMailKopieerAdres').addEventListener('click', 
   kopieerNaarKlembord(gekozen.map(m=>m.email).join(', '), `${gekozen.length} adres(sen) gekopieerd ✓ — plak ze in de bcc van je webmail.`);
 });
 if($('btnMailKopieerTekst')) $('btnMailKopieerTekst').addEventListener('click', ()=>{
-  kopieerNaarKlembord($('mailOnderwerp').value + '\n\n' + $('mailTekst').value, 'Onderwerp + bericht gekopieerd ✓');
+  kopieerNaarKlembord($('mailOnderwerp').value + '\n\n' + mailZonderGrafiek($('mailTekst').value), 'Onderwerp + bericht gekopieerd ✓' + ($('mailTekst').value.includes('[[GRAFIEK]]') ? ' (zonder het positieverloop-plaatje — dat gaat alleen mee bij "Direct versturen")' : ''));
 });
 
 /* ---------- prijzenkast ---------- */
@@ -1835,14 +2209,11 @@ function initialen(naam){
   const delen = naam.trim().split(/\s+/);
   return (delen.length>1 ? delen[0][0]+delen[delen.length-1][0] : naam.slice(0,2)).toUpperCase();
 }
-function renderChart(){
+/* Stand na elke speelronde (positie + cumulatief totaal) — gedeeld door het positieverloop in de
+   app en het plaatje voor de Winterstop-mail, zodat die altijd dezelfde cijfers tonen. */
+function chartStanden(){
   const nrs = rondeNummers().filter(nr=>Object.keys(data.rounds[nr].scores).length);
   const namen = scoreDeelnemers();
-  const houder = $('chartHouder');
-  if(!nrs.length || namen.length < 2){
-    houder.innerHTML = '<div class="leeg">Zodra er rondes zijn ingevoerd verschijnt hier het positieverloop.</div>';
-    return;
-  }
   // Let op: de schrapregel (2 slechtste van de eerste 4 rondes) staat pas vast zodra
   // ronde 4 gespeeld is. Voor de standen-momentopnames van ronde 1 t/m 3 tellen we dus
   // gewoon alles ruw mee (er ís nog geen geldige schrapkeuze) — pas vanaf ronde 4 wordt
@@ -1873,6 +2244,17 @@ function renderChart(){
     });
     standen.push({nr, telt:r.telt, pos, tot:{...cum}});
   });
+
+  return { nrs, namen, standen };
+}
+
+function renderChart(){
+  const { nrs, namen, standen } = chartStanden();
+  const houder = $('chartHouder');
+  if(!nrs.length || namen.length < 2){
+    houder.innerHTML = '<div class="leeg">Zodra er rondes zijn ingevoerd verschijnt hier het positieverloop.</div>';
+    return;
+  }
 
   const stap = 62, padL = 46, padT = 24, padB = 46, rijH = Math.max(34, Math.min(46, 520/namen.length)), labelW = 168;
   const x = i => padL + i*stap;
@@ -1919,6 +2301,125 @@ function renderChart(){
   svg += '</svg>';
   houder.innerHTML = svg;
   houder.scrollLeft = houder.scrollWidth;
+}
+
+/* ---------- positieverloop als JPG (voor in de Winterstop-mail) ---------- */
+function bumpPad(pts){
+  let d = 'M'+pts[0][0].toFixed(1)+','+pts[0][1].toFixed(1);
+  for(let i=1;i<pts.length;i++){
+    const [x0,y0]=pts[i-1], [x1,y1]=pts[i], mx=(x0+x1)/2;
+    d += ' C'+mx.toFixed(1)+','+y0.toFixed(1)+' '+mx.toFixed(1)+','+y1.toFixed(1)+' '+x1.toFixed(1)+','+y1.toFixed(1);
+  }
+  return d;
+}
+// Los SVG-plaatje met vaste kleuren en systeemlettertypes (geen CSS-variabelen of webfonts),
+// zodat het als afbeelding gerenderd kan worden. Zelfde cijfers als het diagram in de app.
+function positieverloopMailSvg(){
+  const { nrs, namen, standen } = chartStanden();
+  if(nrs.length < 2 || namen.length < 2) return null;
+  const BG='#17482F', CHALK='#F2EFE6', DIM='rgba(242,239,230,.60)', AMBER='#FFB300';
+  const FONT = "Helvetica Neue, Helvetica, Arial, sans-serif";
+  const W=1100, padL=70, padR=270, padT=150, padB=64;
+  const rijH = Math.max(28, Math.min(40, 460/namen.length));
+  const stap = (W-padL-padR)/(nrs.length-1);
+  const x = i => padL + i*stap;
+  const y = p => padT + (p-1)*rijH;
+  const H = Math.round(padT + (namen.length-1)*rijH + padB);
+  const laatste = standen[standen.length-1];
+  const podium = {1:'#FFD54F', 2:'#CFD8DC', 3:'#D8975A'};
+
+  let svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="${FONT}">`;
+  svg += `<rect width="${W}" height="${H}" fill="${BG}"/>`;
+  svg += `<text x="40" y="56" font-size="32" font-weight="800" letter-spacing="3" fill="${CHALK}">POSITIEVERLOOP</text>`;
+  svg += `<text x="40" y="86" font-size="18" fill="${DIM}">ETH Scorito BBQ · stand na ronde ${nrs[nrs.length-1]} · de 2 slechtste van de eerste 4 rondes tellen niet mee</text>`;
+
+  for(let p=1; p<=namen.length; p++){
+    svg += `<line x1="${padL-14}" y1="${y(p)}" x2="${x(nrs.length-1)+14}" y2="${y(p)}" stroke="${CHALK}" stroke-opacity="0.09" stroke-width="1.5"/>`;
+    svg += `<text x="${padL-24}" y="${y(p)+6}" text-anchor="end" font-size="17" font-weight="700" fill="${DIM}">${p}e</text>`;
+  }
+  // schrapregel: pas vanaf ronde 4 geldt de echte (aangepaste) stand
+  const i4 = nrs.indexOf(4);
+  if(i4 >= 0){
+    svg += `<line x1="${x(i4)}" y1="${padT-30}" x2="${x(i4)}" y2="${H-padB+8}" stroke="${AMBER}" stroke-width="2" stroke-dasharray="6 7" stroke-opacity="0.65"/>`;
+    svg += `<text x="${x(i4)+10}" y="${padT-34}" font-size="15" font-weight="700" fill="${AMBER}">schrapregel geldt vanaf hier</text>`;
+  }
+  standen.forEach((s,i)=>{
+    svg += `<text x="${x(i)}" y="${H-24}" text-anchor="middle" font-size="16" font-weight="700" fill="${DIM}">R${s.nr}</text>`;
+  });
+
+  const top3 = n => laatste.pos[n] <= 3;
+  const pad = n => bumpPad(standen.map((s,i)=>[x(i), y(s.pos[n])]));
+  namen.filter(n=>!top3(n)).forEach(n=>{
+    svg += `<path d="${pad(n)}" fill="none" stroke="${kleurVoor(n)}" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.9"/>`;
+  });
+  namen.filter(top3).forEach(n=>{
+    svg += `<path d="${pad(n)}" fill="none" stroke="${kleurVoor(n)}" stroke-width="7" stroke-linecap="round"/>`;
+  });
+  namen.forEach(n=>{
+    const groot = top3(n);
+    standen.forEach((s,i)=>{
+      svg += `<circle cx="${x(i).toFixed(1)}" cy="${y(s.pos[n])}" r="${groot?7.5:6}" fill="${kleurVoor(n)}" stroke="${BG}" stroke-width="3"/>`;
+    });
+  });
+
+  // namen aan het einde van de lijnen (uit elkaar getrokken als ze te dicht op elkaar zitten)
+  const eind = namen.map(n=>({n, py:y(laatste.pos[n])})).sort((a,b)=>a.py-b.py || a.n.localeCompare(b.n,'nl'));
+  let vorigeY = -Infinity;
+  eind.forEach(e=>{ e.ly = Math.max(e.py, vorigeY + 30); vorigeY = e.ly; });
+  eind.forEach(e=>{
+    const kleur = kleurVoor(e.n), ax = x(nrs.length-1) + 44, pos = laatste.pos[e.n];
+    if(Math.abs(e.ly - e.py) > 2) svg += `<line x1="${x(nrs.length-1)+10}" y1="${e.py}" x2="${ax-18}" y2="${e.ly}" stroke="${kleur}" stroke-width="2" stroke-opacity="0.5" stroke-dasharray="4 4"/>`;
+    svg += `<circle cx="${ax}" cy="${e.ly}" r="17" fill="${kleur}"${podium[pos]?` stroke="${podium[pos]}" stroke-width="4"`:''}/>`;
+    svg += `<text x="${ax}" y="${e.ly+6}" text-anchor="middle" font-size="15" font-weight="800" fill="#14251C">${esc(initialen(e.n))}</text>`;
+    svg += `<text x="${ax+28}" y="${e.ly+7}" font-size="21" font-weight="${podium[pos]?'800':'600'}" fill="${CHALK}">${esc(e.n)}</text>`;
+  });
+  svg += '</svg>';
+  return { svg, w:W, h:H };
+}
+
+function svgNaarJpg(svgTekst, w, h, schaal){
+  return new Promise((resolve, reject)=>{
+    const img = new Image();
+    img.onload = ()=>{
+      const c = document.createElement('canvas');
+      c.width = Math.round(w*schaal); c.height = Math.round(h*schaal);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#17482F'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      c.toBlob(blob=>{
+        if(!blob){ reject(new Error('JPG maken mislukt')); return; }
+        resolve({ blob, dataUrl: c.toDataURL('image/jpeg', 0.9) });
+      }, 'image/jpeg', 0.9);
+    };
+    img.onerror = ()=>reject(new Error('Het positieverloop kon niet als plaatje getekend worden'));
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svgTekst);
+  });
+}
+function blobNaarBase64(blob){
+  return new Promise((resolve, reject)=>{
+    const r = new FileReader();
+    r.onload = ()=>resolve(String(r.result).split(',')[1]);
+    r.onerror = ()=>reject(new Error('Plaatje lezen mislukt'));
+    r.readAsDataURL(blob);
+  });
+}
+let mailGrafiek = null;   // { blob, dataUrl } van het laatst gemaakte positieverloop-plaatje
+async function maakMailGrafiek(){
+  const s = positieverloopMailSvg();
+  if(!s) throw new Error('Er zijn nog te weinig rondes voor een positieverloop.');
+  mailGrafiek = await svgNaarJpg(s.svg, s.w, s.h, 1.5);
+  return mailGrafiek;
+}
+async function uploadMailGrafiek(){
+  const g = await maakMailGrafiek();   // altijd vers, zodat het klopt met de actuele cijfers
+  const r = await fetch('/.netlify/functions/mailbeeld', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','x-wachtwoord':adminWachtwoord},
+    body: JSON.stringify({ afbeelding: await blobNaarBase64(g.blob) })
+  });
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok || !j.id) throw new Error(j.fout || ('plaatje uploaden mislukt ('+r.status+')'));
+  return j.id;
 }
 
 /* ---------- weekmatrix ---------- */

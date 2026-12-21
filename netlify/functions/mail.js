@@ -31,15 +31,55 @@ function linkjes(veiligeTekst) {
     `<a href="${url}" style="color:#4d7c0f;text-decoration:underline;">${url}</a>`);
 }
 
-// Platte tekst uit de app omzetten naar nette HTML-alinea's.
-function tekstNaarHtml(tekst) {
-  return String(tekst)
+// Plek in de tekst waar een geüploade afbeelding (zie mailbeeld.js) moet komen.
+export const GRAFIEK_MARKER = "[[GRAFIEK]]";
+const SITE_URL = process.env.SITE_URL || "https://ethscoritobbq.com";
+
+// Platte tekst uit de app omzetten naar nette HTML-alinea's. Naast gewone alinea's
+// (gescheiden door een lege regel) kent het formaat:
+//   "## Kop"        eerste regel van een alinea -> koptekst, rest van de alinea eronder
+//   "**vet**"       dikgedrukt
+//   [[GRAFIEK]]     eigen alinea -> de afbeelding (of niets als er geen afbeelding is)
+function tekstNaarHtml(tekst, afbeeldingUrl) {
+  const genormaliseerd = String(tekst).replace(/[ \t]*\[\[GRAFIEK\]\][ \t]*/g, "\n\n" + GRAFIEK_MARKER + "\n\n");
+  const inline = (t) => linkjes(escapeHtml(t)).replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/\n/g, "<br>");
+  return genormaliseerd
     .split(/\n{2,}/)
-    .map(blok => `<p style="margin:0 0 16px 0;">${linkjes(escapeHtml(blok)).replace(/\n/g, "<br>")}</p>`)
+    .map(blok => blok.trim())
+    .filter(Boolean)
+    .map(blok => {
+      if (blok === GRAFIEK_MARKER) {
+        if (!afbeeldingUrl) return "";
+        return `<p style="margin:0 0 20px 0;"><img src="${escapeHtml(afbeeldingUrl)}" alt="Positieverloop" width="536" style="display:block;width:100%;max-width:536px;height:auto;border:0;border-radius:8px;"></p>`;
+      }
+      const regels = blok.split("\n");
+      let kop = "";
+      let rest = blok;
+      if (regels[0].startsWith("## ")) {
+        kop = `<h2 style="margin:28px 0 10px 0;padding-bottom:6px;border-bottom:3px solid ${KLEUR_ACCENT};font-size:20px;line-height:1.3;color:${KLEUR_BALK};">${inline(regels[0].slice(3))}</h2>`;
+        rest = regels.slice(1).join("\n").trim();
+      }
+      return kop + (rest ? `<p style="margin:0 0 16px 0;">${inline(rest)}</p>` : "");
+    })
     .join("");
 }
 
-export function bouwHtml({ tekst, logoUrl, afzenderNaam }) {
+// Platte-tekstversie: zelfde bericht zonder de opmaakcodes.
+export function platteTekst(tekst) {
+  return String(tekst)
+    .replace(/^[ \t]*\[\[GRAFIEK\]\][ \t]*$/gm, "")
+    .replace(/^## /gm, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+// URL van een geüploade mailafbeelding, of null als het id er niet uitziet als een echt id.
+export function afbeeldingUrlVoor(id) {
+  return /^[a-f0-9]{24}$/.test(String(id || "")) ? `${SITE_URL}/.netlify/functions/mailbeeld?id=${id}` : null;
+}
+
+export function bouwHtml({ tekst, logoUrl, afzenderNaam, afbeeldingUrl }) {
   return `<!DOCTYPE html>
 <html lang="nl">
 <body style="margin:0;padding:0;background:#f3f4f6;">
@@ -57,7 +97,7 @@ export function bouwHtml({ tekst, logoUrl, afzenderNaam }) {
 
         <tr>
           <td style="padding:28px 32px;color:${KLEUR_TEKST};font-size:16px;line-height:1.6;">
-            ${tekstNaarHtml(tekst)}
+            ${tekstNaarHtml(tekst, afbeeldingUrl)}
           </td>
         </tr>
 
@@ -105,7 +145,8 @@ export default async (req) => {
   let body;
   try { body = await req.json(); } catch { body = null; }
   // "modus" (bcc/aan) uit oudere frontends wordt bewust genegeerd.
-  const { ontvangers, onderwerp, tekst, naarAdmin } = body || {};
+  const { ontvangers, onderwerp, tekst, naarAdmin, afbeeldingId } = body || {};
+  const afbeeldingUrl = afbeeldingUrlVoor(afbeeldingId);
 
   if (!onderwerp || !tekst) {
     return Response.json({ fout: "Onvolledige mail (onderwerp of tekst ontbreekt)." }, { status: 400 });
@@ -145,8 +186,8 @@ export default async (req) => {
       afzenderAdres,
       antwoordAdres,
       onderwerp,
-      tekst,                                             // fallback voor tekst-only clients
-      html: bouwHtml({ tekst, logoUrl, afzenderNaam }),  // opgemaakte versie
+      tekst: platteTekst(tekst),                         // fallback voor tekst-only clients
+      html: bouwHtml({ tekst, logoUrl, afzenderNaam, afbeeldingUrl }),  // opgemaakte versie
       ontvangers: geldig
     });
 
